@@ -1,0 +1,344 @@
+<div class="container">
+  < img class="gif-overlay" src="https://media.giphy.com/media/v1.Y2lkPTc5MGI3NjExM3ZpcWZ6Zmd6b3R4b29wOHZndXN6OHY2Z3I0M2p3bnd6ZnA3dWZ1OCZlcD12MV9pbnRlcm5hbF9naWZfYnlfaWQmY3Q9cw/3orif9XMRffF582VEc/giphy.gif" alt="dancer">
+  
+  <video id="webcam" autoplay playsinline></video>
+  
+  <canvas id="output_canvas"></canvas>
+</div>
+
+
+
+
+<style>
+body {
+  margin: 0;
+  padding: 0;
+  background-color: #000;
+  overflow: hidden;
+}
+
+/* 🌟 修改重点：强行把整个容器锁死在屏幕左上角，铺满100% */
+.container {
+  position: fixed; /* 从 relative 改为 fixed，彻底脱离 CodePen 的排版限制 */
+  top: 0;
+  left: 0;
+  width: 100vw !important;
+  height: 100vh !important;
+  z-index: 999; /* 让它显示在最上层 */
+  background: #000;
+}
+
+#webcam {
+  display: none;
+}
+
+/* 🌟 修改重点：强制画布填满容器，居中对齐 */
+#output_canvas {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%) scaleX(-1); /* 完美居中 + 镜像翻转 */
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover; /* 裁剪充满，不留任何黑边 */
+}
+
+.gif-overlay {
+  position: absolute;
+  left: 30px;
+  bottom: 30px;
+  width: 120px;
+  z-index: 1000; /* 确保小人在最前面跳舞 */
+  opacity: 0.8;
+  pointer-events: none;
+}
+</style>
+
+
+
+
+
+<script>
+const videoElement = document.getElementById('webcam');
+const canvasElement = document.getElementById('output_canvas');
+const canvasCtx = canvasElement.getContext('2d');
+
+const hands = new Hands({
+  locateFile: (file) => `https://registry.npmmirror.com/@mediapipe/hands/latest/files/${file}`
+});
+
+hands.setOptions({
+  maxNumHands: 2,              
+  modelComplexity: 1,          
+  minDetectionConfidence: 0.6,
+  minTrackingConfidence: 0.6
+});
+
+hands.onResults(onResults);
+
+// 存储字迹的数组
+let strokeHistory = []; 
+let currentStroke = [];
+
+// 写字冷却计数器
+let writingCooldownFrames = 0; 
+
+// 记录当前“画笔”是否处于压下状态
+let isPenDown = false; 
+
+// 🌟 优化 1：黄金平滑系数 0.25，大幅提升响应速度，彻底消灭跟手延迟
+const SMOOTHING_FACTOR = 0.25; 
+let smoothedIndex = { x: 0, y: 0, isInitialized: false };
+
+// 食指防抖减震器
+function smoothIndexPoint(newPoint) {
+  if (!smoothedIndex.isInitialized) {
+    smoothedIndex.x = newPoint.x; smoothedIndex.y = newPoint.y;
+    smoothedIndex.isInitialized = true;
+    return newPoint;
+  }
+  smoothedIndex.x = smoothedIndex.x + SMOOTHING_FACTOR * (newPoint.x - smoothedIndex.x);
+  smoothedIndex.y = smoothedIndex.y + SMOOTHING_FACTOR * (newPoint.y - smoothedIndex.y);
+  return { x: smoothedIndex.x, y: smoothedIndex.y };
+}
+
+function getDistance(p1, p2) {
+  return Math.sqrt(Math.pow(p1.x - p2.x, 2) + Math.pow(p1.y - p2.y, 2));
+}
+
+function isFullHandOpen(landmarks) {
+  const tips = [8, 12, 16, 20];
+  const joints = [6, 10, 14, 18];
+  let openFingers = 0;
+  for(let i=0; i<4; i++) {
+    if(landmarks[tips[i]].y < landmarks[joints[i]].y) openFingers++;
+  }
+  return openFingers === 4; 
+}
+
+function onResults(results) {
+  if (canvasElement.width !== results.image.width) {
+    canvasElement.width = results.image.width;
+    canvasElement.height = results.image.height;
+  }
+
+  canvasCtx.save();
+  canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+  // 【特效层 1】全屏黑白底图
+  canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+  canvasCtx.globalCompositeOperation = 'color';
+  canvasCtx.fillStyle = '#ffffff'; 
+  canvasCtx.fillRect(0, 0, canvasElement.width, canvasElement.height);
+  canvasCtx.globalCompositeOperation = 'source-over';
+
+  // ====================================================
+  // 🎬 模式一：双手在场 —— 【四指画框模式】
+  // ====================================================
+  if (results.multiHandLandmarks && results.multiHandLandmarks.length === 2) {
+    if (currentStroke.length > 0) {
+      strokeHistory.push(currentStroke);
+      currentStroke = [];
+    }
+    smoothedIndex.isInitialized = false;
+    isPenDown = false; 
+    writingCooldownFrames = 15; 
+
+    const hand1 = results.multiHandLandmarks[0];
+    const hand2 = results.multiHandLandmarks[1];
+
+    const h1_thumb = { x: hand1[4].x * canvasElement.width, y: hand1[4].y * canvasElement.height };
+    const h1_index = { x: hand1[8].x * canvasElement.width, y: hand1[8].y * canvasElement.height };
+    const h2_thumb = { x: hand2[4].x * canvasElement.width, y: hand2[4].y * canvasElement.height };
+    const h2_index = { x: hand2[8].x * canvasElement.width, y: hand2[8].y * canvasElement.height };
+
+    const allX = [h1_thumb.x, h1_index.x, h2_thumb.x, h2_index.x];
+    const allY = [h1_thumb.y, h1_index.y, h2_thumb.y, h2_index.y];
+
+    const rectX = Math.min(...allX);
+    const rectY = Math.min(...allY);
+    const rectWidth = Math.max(...allX) - rectX;
+    const rectHeight = Math.max(...allY) - rectY;
+
+    canvasCtx.save();
+    canvasCtx.beginPath();
+    canvasCtx.rect(rectX, rectY, rectWidth, rectHeight);
+    canvasCtx.clip();
+    canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+    canvasCtx.restore();
+
+    canvasCtx.save();
+    canvasCtx.shadowBlur = 25;
+    canvasCtx.shadowColor = '#00ffcc';
+    canvasCtx.strokeStyle = '#00ffcc';
+    canvasCtx.lineWidth = 5;
+    canvasCtx.beginPath();
+    canvasCtx.rect(rectX, rectY, rectWidth, rectHeight);
+    canvasCtx.stroke();
+    canvasCtx.restore();
+
+    canvasCtx.fillStyle = '#00ffcc';
+    const points = [h1_thumb, h1_index, h2_thumb, h2_index];
+    points.forEach(p => {
+      canvasCtx.beginPath();
+      canvasCtx.arc(p.x, p.y, 6, 0, 2 * Math.PI);
+      canvasCtx.fill();
+    });
+  } 
+  // ====================================================
+  // 🎬 模式二：单手在场 —— 【超快响应粉画笔模式】
+  // ====================================================
+  else if (results.multiHandLandmarks && results.multiHandLandmarks.length === 1) {
+    if (writingCooldownFrames > 0) writingCooldownFrames--;
+
+    const hand = results.multiHandLandmarks[0];
+    const rawThumbTip = { x: hand[4].x * canvasElement.width, y: hand[4].y * canvasElement.height };
+    const rawIndexTip = { x: hand[8].x * canvasElement.width, y: hand[8].y * canvasElement.height };
+
+    // 仅对绘图线条轨迹进行防抖，确保笔触圆滑
+    const indexTip = smoothIndexPoint(rawIndexTip);
+
+    // 1. 张开全手掌擦除
+    if (isFullHandOpen(hand)) {
+      strokeHistory = []; 
+      currentStroke = []; 
+      isPenDown = false;
+      
+      canvasCtx.strokeStyle = 'rgba(255, 182, 193, 0.4)';
+      canvasCtx.lineWidth = 2;
+      canvasCtx.beginPath();
+      canvasCtx.arc(indexTip.x, indexTip.y, 50, 0, 2 * Math.PI);
+      canvasCtx.stroke();
+    } 
+    // 2. 紧急制动写字判断
+    else {
+      // 🌟 核心优化 2：落笔与抬笔改用 100% 零延迟的原始坐标（raw）进行测量，实现手开线断！
+      const rawDistance = getDistance(rawThumbTip, rawIndexTip);
+
+      if (!isPenDown) {
+        // 未写字状态：捏紧（小于 40 像素）且冷却结束，落笔
+        if (rawDistance < 40 && writingCooldownFrames === 0) {
+          isPenDown = true;
+        }
+      } else {
+        // 已写字状态：🌟 收紧抬笔判定（大于 50 像素）。手只要一松开，立刻触发刹车抬笔！
+        if (rawDistance > 50) {
+          isPenDown = false; 
+        }
+      }
+
+      // 绘图执行
+      if (isPenDown) {
+        currentStroke.push({ x: indexTip.x, y: indexTip.y });
+        
+        canvasCtx.fillStyle = '#FF69B4';
+        canvasCtx.save();
+        canvasCtx.shadowBlur = 18;
+        canvasCtx.shadowColor = '#FFB6C1';
+        canvasCtx.beginPath();
+        canvasCtx.arc(indexTip.x, indexTip.y, 9, 0, 2 * Math.PI);
+        canvasCtx.fill();
+        canvasCtx.restore();
+      } 
+      // 纯移动准心
+      else {
+        if (currentStroke.length > 0) {
+          strokeHistory.push(currentStroke);
+          currentStroke = []; 
+        }
+        canvasCtx.strokeStyle = 'rgba(255, 105, 180, 0.5)';
+        canvasCtx.lineWidth = 3;
+        canvasCtx.beginPath();
+        canvasCtx.arc(indexTip.x, indexTip.y, 6, 0, 2 * Math.PI);
+        canvasCtx.stroke();
+      }
+    }
+  } else {
+    if (currentStroke.length > 0) {
+      strokeHistory.push(currentStroke);
+      currentStroke = [];
+    }
+    smoothedIndex.isInitialized = false;
+    isPenDown = false;
+  }
+
+  // ====================================================
+  // 🎨 梦幻粉色字迹渲染
+  // ====================================================
+  const setPinkPenStyle = (ctx) => {
+    ctx.strokeStyle = '#FF69B4'; 
+    ctx.lineWidth = 9;         
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.shadowBlur = 20;
+    ctx.shadowColor = '#FFB6C1'; 
+  };
+
+  canvasCtx.save();
+  
+  strokeHistory.forEach(stroke => {
+    if (stroke.length > 1) {
+      canvasCtx.save();
+      setPinkPenStyle(canvasCtx);
+      canvasCtx.beginPath();
+      canvasCtx.moveTo(stroke[0].x, stroke[0].y);
+      for (let i = 1; i < stroke.length; i++) {
+        canvasCtx.lineTo(stroke[i].x, stroke[i].y);
+      }
+      canvasCtx.stroke();
+      canvasCtx.restore();
+    }
+  });
+
+  if (currentStroke.length > 1) {
+    canvasCtx.save();
+    setPinkPenStyle(canvasCtx);
+    canvasCtx.beginPath();
+    canvasCtx.moveTo(currentStroke[0].x, currentStroke[0].y);
+    for (let i = 1; i < currentStroke.length; i++) {
+      canvasCtx.lineTo(currentStroke[i].x, currentStroke[i].y);
+    }
+    canvasCtx.stroke();
+    canvasCtx.restore();
+  }
+  
+  canvasCtx.restore();
+  canvasCtx.restore();
+}
+
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: 640, height: 480, frameRate: { ideal: 60 } },
+    audio: false
+  });
+  videoElement.srcObject = stream;
+  
+  videoElement.addEventListener('loadedmetadata', () => {
+    async function predictWebcam() {
+      if (!videoElement.paused && videoElement.readyState >= 3) {
+        await hands.send({ image: videoElement });
+      }
+      requestAnimationFrame(predictWebcam);
+    }
+    predictWebcam();
+  });
+}
+
+startCamera();
+</script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
